@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { clamp, damp, pushLog } from '../state.js';
+import { clamp, damp, getObstacleTopAt, pushLog } from '../state.js';
 
 const _dockWorldPos = new THREE.Vector3();
 const _dockWorldQuat = new THREE.Quaternion();
 const _targetPos = new THREE.Vector3();
 const _lookTarget = new THREE.Vector3();
+const _lookMat = new THREE.Matrix4();
+const _targetQuat = new THREE.Quaternion();
+const _mastWorldPos = new THREE.Vector3();
 
 function enableShadows(obj) {
   obj.traverse((c) => {
@@ -156,11 +159,19 @@ export function createDrone(materials, droneDockSlot, scene, droneCamera) {
     }
   }
 
-  function update(state, dt) {
+  function update(state, dt, mastTopObj) {
     droneDockSlot.updateWorldMatrix(true, false);
     droneDockSlot.getWorldPosition(_dockWorldPos);
     droneDockSlot.getWorldQuaternion(_dockWorldQuat);
     const dockRestY = _dockWorldPos.y + 0.105;
+
+    // Sichere Mindesthöhe über der ausgefahrenen Mastspitze (inkl. Beacon + Kufen-Abstand)
+    let mastClearY = state.drone.hoverAltitude;
+    if (mastTopObj) {
+      mastTopObj.updateWorldMatrix(true, false);
+      mastTopObj.getWorldPosition(_mastWorldPos);
+      mastClearY = Math.max(mastClearY, _mastWorldPos.y + 0.9);
+    }
 
     const status = state.drone.status;
     const flying = status !== 'DOCKED';
@@ -179,7 +190,6 @@ export function createDrone(materials, droneDockSlot, scene, droneCamera) {
       state.drone.pos.z = damp(state.drone.pos.z, _dockWorldPos.z, 4.0, dt);
       state.drone.pos.y = damp(state.drone.pos.y, targetY, 2.8, dt);
       scoutDrone.position.set(state.drone.pos.x, state.drone.pos.y, state.drone.pos.z);
-      scoutDrone.rotation.set(0, state.drone.yaw, 0);
       rotorDiscMat.opacity = 0.34;
       if (Math.abs(state.drone.pos.y - targetY) < 0.08) {
         state.drone.status = 'HOVERING';
@@ -189,7 +199,6 @@ export function createDrone(materials, droneDockSlot, scene, droneCamera) {
       const bob = Math.sin(state.simTime * 3.8) * 0.05;
       state.drone.pos.y = damp(state.drone.pos.y, state.drone.hoverAltitude + bob, 4.0, dt);
       scoutDrone.position.set(state.drone.pos.x, state.drone.pos.y, state.drone.pos.z);
-      scoutDrone.rotation.set(0.03, state.drone.yaw, 0);
       rotorDiscMat.opacity = 0.36;
       if (state.drone.phaseTime > 0.7) {
         state.drone.status = 'ORBITING';
@@ -201,16 +210,25 @@ export function createDrone(materials, droneDockSlot, scene, droneCamera) {
       state.drone.orbitAngle += dt * (0.72 * (3.2 / Math.max(2.0, radius)));
       const tx = state.position.x + Math.cos(state.drone.orbitAngle) * radius;
       const tz = state.position.z + Math.sin(state.drone.orbitAngle) * radius;
-      const ty = state.drone.hoverAltitude + Math.sin(state.simTime * 2.5) * 0.14;
+      const obsTop = Math.max(
+        getObstacleTopAt(state.drone.pos.x, state.drone.pos.z, 0.55),
+        getObstacleTopAt(tx, tz, 0.55)
+      );
+      const ty = Math.max(
+        state.drone.hoverAltitude + Math.sin(state.simTime * 2.5) * 0.14,
+        obsTop > 0 ? obsTop + 0.55 : 0
+      );
 
       state.drone.pos.x = damp(state.drone.pos.x, tx, 3.8, dt);
-      state.drone.pos.y = damp(state.drone.pos.y, ty, 3.5, dt);
+      state.drone.pos.y = damp(state.drone.pos.y, ty, obsTop > 0 ? 5.5 : 3.5, dt);
       state.drone.pos.z = damp(state.drone.pos.z, tz, 3.8, dt);
 
       scoutDrone.position.set(state.drone.pos.x, state.drone.pos.y, state.drone.pos.z);
-      // Nase leicht nach innen zur Arena/Roboter richten
+      // Nase weich nach innen zur Arena/Roboter drehen (kein 92°-Sprung beim Orbit-Eintritt)
       _lookTarget.set(state.position.x, 0.75, state.position.z);
-      scoutDrone.lookAt(_lookTarget);
+      _lookMat.lookAt(_lookTarget, scoutDrone.position, THREE.Object3D.DEFAULT_UP);
+      _targetQuat.setFromRotationMatrix(_lookMat);
+      scoutDrone.quaternion.slerp(_targetQuat, Math.min(1, dt * 4.5));
       state.drone.yaw = scoutDrone.rotation.y;
       rotorDiscMat.opacity = 0.38;
     } else if (status === 'RECALLING') {
@@ -219,10 +237,19 @@ export function createDrone(materials, droneDockSlot, scene, droneCamera) {
         state.drone.pos.x - _targetPos.x,
         state.drone.pos.z - _targetPos.z
       );
-      const targetY = horizDist > 0.35 ? state.drone.hoverAltitude : _targetPos.y;
-      state.drone.pos.x = damp(state.drone.pos.x, _targetPos.x, 3.4, dt);
-      state.drone.pos.z = damp(state.drone.pos.z, _targetPos.z, 3.4, dt);
-      state.drone.pos.y = damp(state.drone.pos.y, targetY, 3.2, dt);
+      const obsTop = Math.max(
+        getObstacleTopAt(state.drone.pos.x, state.drone.pos.z, 0.55),
+        getObstacleTopAt(_targetPos.x, _targetPos.z, 0.55)
+      );
+      const cruiseY = Math.max(mastClearY, obsTop > 0 ? obsTop + 0.55 : 0);
+      // Erst ab <= 0.03 m Versatz absinken -> Rotorschutz (r = 0.305 m) bleibt immer weit frei vom Mast!
+      const targetY = horizDist > 0.03 ? cruiseY : _targetPos.y;
+      const clearForApproach = horizDist <= 0.03 || state.drone.pos.y >= cruiseY - 0.1;
+      if (clearForApproach) {
+        state.drone.pos.x = damp(state.drone.pos.x, _targetPos.x, 4.2, dt);
+        state.drone.pos.z = damp(state.drone.pos.z, _targetPos.z, 4.2, dt);
+      }
+      state.drone.pos.y = damp(state.drone.pos.y, targetY, 4.2, dt);
 
       scoutDrone.position.set(state.drone.pos.x, state.drone.pos.y, state.drone.pos.z);
       scoutDrone.quaternion.slerp(_dockWorldQuat, Math.min(1, dt * 4.5));

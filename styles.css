@@ -1094,9 +1094,16 @@ input[type='range']:focus-visible {
   }
 
   .drone-pip {
-    width: 158px;
+    width: 176px;
     top: 8px;
     right: 8px;
+  }
+
+  .pip-head {
+    white-space: nowrap;
+    gap: 6px;
+    font-size: 9px;
+    padding: 4px 6px;
   }
 
   .failure-banner {

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { TRIPOD_GROUP_A, clamp } from '../state.js';
+import { LEG_IDS, TRIPOD_GROUP_A, clamp, damp } from '../state.js';
 
 // Geometrische Konstanten des sechsbeinigen Hexapods (+X = links, +Z = vorne, +Y = oben)
 export const COXA_LEN = 0.24;
@@ -246,6 +246,13 @@ export function createLeg(id, materials) {
 
     if (legState.manualActive) {
       theta2 = clamp(theta2 + THREE.MathUtils.degToRad(legState.manualKnee), -2.55, -0.25);
+      // Manuelle Knie-Beugung darf Fuß nicht unter den Boden (y = 0) drücken
+      const minLocalY = FOOT_PAD_HEIGHT - hipPosRoot.y;
+      const footLocalY = FEMUR_LEN * Math.sin(theta1) + TIBIA_LEN * Math.sin(theta1 + theta2);
+      if (footLocalY < minLocalY) {
+        const sinTarget = clamp((minLocalY - FEMUR_LEN * Math.sin(theta1)) / TIBIA_LEN, -1, 1);
+        theta2 = clamp(Math.asin(sinTarget) - theta1, -2.55, -0.25);
+      }
     }
 
     let ankleAngle = -(theta1 + theta2);
@@ -257,18 +264,19 @@ export function createLeg(id, materials) {
     upperLeg.rotation.set(0, 0, theta1);
     kneeJoint.rotation.set(0, 0, theta2);
     ankleJoint.rotation.set(0, 0, ankleAngle);
+  }
 
-    // LED-Farbe nach Beinstatus setzen
+  function updateLed(status, isError, blinkOn) {
     if (isError) {
       const col = blinkOn ? 0xef4444 : 0x7f1d1d;
       legLedMat.color.setHex(col);
       legLedMat.emissive.setHex(0xef4444);
       legLedMat.emissiveIntensity = blinkOn ? 2.4 : 0.4;
-    } else if (legState.status === 'lifting' || legState.status === 'moving') {
+    } else if (status === 'lifting' || status === 'moving') {
       legLedMat.color.setHex(0x38bdf8);
       legLedMat.emissive.setHex(0x38bdf8);
       legLedMat.emissiveIntensity = 1.6;
-    } else if (legState.status === 'idle') {
+    } else if (status === 'idle') {
       legLedMat.color.setHex(0x64748b);
       legLedMat.emissive.setHex(0x334155);
       legLedMat.emissiveIntensity = 0.25;
@@ -279,89 +287,238 @@ export function createLeg(id, materials) {
     }
   }
 
-  function updateFromState(state, bodyPos, bodyQuat, yawQuat, dt) {
+  function gaitProfile(phase) {
+    const twoPi = Math.PI * 2;
+    const p = ((phase % twoPi) + twoPi) % twoPi;
+    if (p < Math.PI) {
+      // Swing (Luft): glatt von -1 nach +1 (vorwärts!)
+      return { s: -Math.cos(p), liftFrac: Math.sin(p) };
+    }
+    // Stance (Bodenkontakt): exakt linear von +1 nach -1 für 0 m Rutschen
+    return { s: 1 - (2 * (p - Math.PI)) / Math.PI, liftFrac: 0 };
+  }
+
+  // Blend-Faktoren (nur im An-/Auslauf, im Dauerlauf = 1.0 -> 0 m Stance-Slip & 0% Schweben)
+  let lastWalkStride = 0;
+  let lastWalkLift = 0;
+  let lastRotOffset = 0;
+  let lastRotLift = 0;
+  let anchorOffX = 0;
+  let anchorOffZ = 0;
+  let anchorOffLift = 0;
+  let curYawErrX = 0;
+  let lastFootX = null;
+  let lastFootZ = null;
+  let lastTotalLift = 0;
+  let wasGaitActive = false;
+  let wasPowered = true;
+
+  function updateFromState(state, bodyPos, bodyQuat, yawQuat, dt, gait = {}) {
     const legState = state.legs[id];
     const powered = state.powerState === 'online';
+    const fwdSpeed = gait.fwdSpeed ?? 0;
+    const rotSpeed = gait.rotSpeed ?? 0;
+    const omega = gait.omega ?? 0;
+    const walkBlend = state.locomotion.walkBlend ?? 0;
+    const rotBlend = state.locomotion.rotBlend ?? 0;
 
     // Hüft-Montagepunkt auf dem (geneigten + gedrehten) Chassis
     _vHip.set(config.mount[0], config.mount[1], config.mount[2]).applyQuaternion(bodyQuat).add(bodyPos);
-    // Mindestbodenfreiheit der Hüfte gegen Bodenclipping
     if (_vHip.y < 0.14) _vHip.y = 0.14;
 
-    // Ruhe-Fußpunkt im gedrehten yaw-Rahmen (saubere Ausrichtung über -180°..+180°)
-    const restX = config.restFoot[0];
-    const restZ = config.restFoot[2];
+    // Idealer Ruhe-Fußpunkt im gedrehten yaw-Rahmen
+    _vA.set(config.restFoot[0], 0, config.restFoot[2]).applyQuaternion(yawQuat);
+    const idealX = _vA.x;
+    const idealZ = _vA.z;
 
-    // Gangzyklus (alternierender Tripod-Gang: FL+MR+RL vs FR+ML+RR)
-    let strideX = 0;
-    let strideZ = 0;
-    let liftY = 0;
+    if (!legState.anchor) {
+      legState.anchor = { x: idealX, z: idealZ };
+      legState.yawStepActive = false;
+      legState.yawStepT = 0;
+      lastFootX = idealX;
+      lastFootZ = idealZ;
+      lastTotalLift = 0;
+      anchorOffX = 0;
+      anchorOffZ = 0;
+      anchorOffLift = 0;
+    }
+
     const mode = powered ? state.locomotion.mode : 'idle';
+    const gaitActive = mode !== 'idle' && omega > 0.001;
     const stepAmp = 0.08 + (state.locomotion.stepHeight / 100) * 0.26;
     const isGroupA = TRIPOD_GROUP_A.has(id);
+    let targetYawErrX = 0;
 
-    if (mode !== 'idle') {
+    // Bei frischem Reset auf 0 alles sauber zurücksetzen
+    if (!gaitActive && walkBlend === 0 && rotBlend === 0 && state.locomotion.phase === 0) {
+      lastWalkStride = 0;
+      lastWalkLift = 0;
+      lastRotOffset = 0;
+      lastRotLift = 0;
+    }
+
+    if (gaitActive) {
       const legPhase = state.locomotion.phase + (isGroupA ? 0 : Math.PI);
-      const s = Math.sin(legPhase);
-      const c = Math.cos(legPhase);
-      const swing = Math.max(0, s);
+      const { s, liftFrac } = gaitProfile(legPhase);
+      const halfStanceTime = Math.PI / omega;
 
-      if (mode === 'walk') {
-        strideZ = c * 0.24;
-        liftY = swing * stepAmp;
-      } else if (mode === 'crawl') {
-        strideZ = c * 0.28;
-        liftY = swing * Math.min(stepAmp * 0.72, 0.2);
+      if (mode === 'walk' || mode === 'crawl' || mode === 'climb' || gait.backingOut) {
+        const halfStride = clamp((fwdSpeed * halfStanceTime) * 0.5, -0.32, 0.32);
+        lastWalkStride = s * halfStride;
+        const modeLift =
+          mode === 'crawl'
+            ? Math.min(stepAmp * 0.72, 0.2)
+            : mode === 'climb'
+              ? stepAmp + (config.mount[2] > 0.2 ? 0.18 : config.mount[2] < -0.2 ? 0.04 : 0.09)
+              : stepAmp;
+        lastWalkLift = liftFrac * modeLift;
       } else if (mode === 'rotate') {
-        // Tangentiale Drehbewegung um Chassis-Mitte
-        const len = Math.hypot(restX, restZ) || 1;
-        const tx = -restZ / len;
-        const tz = restX / len;
-        strideX = tx * c * 0.2;
-        strideZ = tz * c * 0.2;
-        liftY = swing * stepAmp * 0.85;
-      } else if (mode === 'climb') {
-        const frontBias = config.mount[2] > 0.2 ? 0.18 : config.mount[2] < -0.2 ? 0.04 : 0.09;
-        strideZ = c * 0.22;
-        liftY = swing * (stepAmp + frontBias);
+        const halfYaw = clamp((rotSpeed * halfStanceTime) * 0.5, 0, 0.28);
+        lastRotOffset = s * halfYaw;
+        lastRotLift = liftFrac * stepAmp * 0.85;
       }
 
       if (state.failure.active && state.failure.affectedLeg === id) {
-        liftY *= 0.55;
-        strideX += Math.sin(state.simTime * 16.0) * 0.025 * state.failure.severity;
+        lastWalkLift *= 0.55;
+        lastRotLift *= 0.55;
+        targetYawErrX = Math.sin(state.simTime * 16.0) * 0.025 * state.failure.severity;
       }
+    }
+
+    // Bei Übergang Stand/Body-Yaw -> Gang aktuellen Fußort weich überführen (kein Sprung!)
+    if (gaitActive && !wasGaitActive) {
+      anchorOffX = (lastFootX ?? idealX) - idealX;
+      anchorOffZ = (lastFootZ ?? idealZ) - idealZ;
+      anchorOffLift = lastTotalLift;
+      legState.yawStepActive = false;
+      legState.yawStepT = 0;
+    }
+
+    // Bei Stromausfall mitten im Schritt aktuelle Fußposition einfrieren & sanft absenken
+    if (wasPowered && !powered) {
+      legState.anchor.x = lastFootX ?? idealX;
+      legState.anchor.z = lastFootZ ?? idealZ;
+      anchorOffLift = lastTotalLift;
+      anchorOffX = 0;
+      anchorOffZ = 0;
+      legState.yawStepActive = false;
+      legState.yawStepT = 0;
+    }
+
+    curYawErrX = damp(curYawErrX, targetYawErrX, 8.0, dt);
+
+    const strideZ = lastWalkStride * walkBlend;
+    const rotOffset = lastRotOffset * rotBlend;
+    const gaitLift = lastWalkLift * walkBlend + lastRotLift * rotBlend;
+    const fadingGait = walkBlend > 0.005 || rotBlend > 0.005;
+
+    let footX = idealX;
+    let footZ = idealZ;
+    let yawStepLift = 0;
+
+    if (gaitActive || fadingGait) {
+      anchorOffX = damp(anchorOffX, 0, 6.0, dt);
+      anchorOffZ = damp(anchorOffZ, 0, 6.0, dt);
+      anchorOffLift = damp(anchorOffLift, 0, 6.0, dt);
+      legState.anchor.x = idealX;
+      legState.anchor.z = idealZ;
+      legState.yawStepActive = false;
+      legState.yawStepT = 0;
+      footX = idealX + anchorOffX;
+      footZ = idealZ + anchorOffZ;
+    } else if (powered) {
+      anchorOffX = 0;
+      anchorOffZ = 0;
+      anchorOffLift = damp(anchorOffLift, 0, 6.0, dt);
+      const dist = Math.hypot(idealX - legState.anchor.x, idealZ - legState.anchor.z);
+      const myGroup = isGroupA ? 'A' : 'B';
+      const otherGroup = isGroupA ? 'B' : 'A';
+      if (legState.yawStepActive) {
+        legState.yawStepT += dt / 0.16;
+        if (legState.yawStepT >= 1) {
+          legState.anchor.x = legState.yawStepTo.x;
+          legState.anchor.z = legState.yawStepTo.z;
+          legState.yawStepActive = false;
+          legState.yawStepT = 0;
+          state.body.yawStepGroup = otherGroup;
+        }
+      } else {
+        // Strikt abwechselndes Tripod-Nachsetzen ohne Aushungern der Gegengruppe
+        const otherGroupStepping = LEG_IDS.some(
+          (oid) => TRIPOD_GROUP_A.has(oid) !== isGroupA && state.legs[oid].yawStepActive
+        );
+        const turnGroup = state.body.yawStepGroup || 'A';
+        if (dist > 0.16 && !otherGroupStepping && turnGroup === myGroup) {
+          legState.yawStepActive = true;
+          legState.yawStepT = 0;
+          legState.yawStepFrom = { x: legState.anchor.x, z: legState.anchor.z };
+          legState.yawStepTo = { x: idealX, z: idealZ };
+        }
+      }
+
+      if (legState.yawStepActive) {
+        const u = legState.yawStepT;
+        // Erst senkrecht abheben (u < 0.12), dann schwingen, zuletzt senkrecht absetzen (u > 0.88)
+        const hu = clamp((u - 0.12) / 0.76, 0, 1);
+        const ease = hu * hu * (3 - 2 * hu);
+        footX = legState.yawStepFrom.x + (legState.yawStepTo.x - legState.yawStepFrom.x) * ease;
+        footZ = legState.yawStepFrom.z + (legState.yawStepTo.z - legState.yawStepFrom.z) * ease;
+        yawStepLift = Math.sin(u * Math.PI) * 0.16;
+      } else {
+        footX = legState.anchor.x;
+        footZ = legState.anchor.z;
+      }
+    } else {
+      // Ohne Strom: am letzten Ort sanft zu Boden sinken (kein 0.54 m Sprung!)
+      anchorOffLift = damp(anchorOffLift, 0, 5.0, dt);
+      footX = legState.anchor.x;
+      footZ = legState.anchor.z;
     }
 
     // Manuelles Lift/Plant animieren
     const targetLift = legState.footLifted ? 1 : 0;
-    legState.liftAmount += (targetLift - legState.liftAmount) * Math.min(1, dt * 8);
-    liftY += legState.liftAmount * 0.34;
+    legState.liftAmount = damp(legState.liftAmount, targetLift, 8.0, dt);
+    const totalLift = gaitLift + yawStepLift + anchorOffLift + legState.liftAmount * 0.34;
 
-    // Bein-Status setzen
+    lastFootX = footX;
+    lastFootZ = footZ;
+    lastTotalLift = totalLift;
+    wasGaitActive = gaitActive;
+    wasPowered = powered;
+
+    // Stride in robotRoot-Koordinaten anwenden (richtige Schrittachse auch bei Body Yaw != 0°)
+    _vA.set(footX + curYawErrX, 0, footZ);
+    if (Math.abs(rotOffset) > 1e-5) _vA.applyAxisAngle(_yAxis, rotOffset);
+    _vA.z += strideZ;
+    _vA.y = FOOT_PAD_HEIGHT + totalLift;
+
     const isError = state.failure.active && state.failure.affectedLeg === id;
-    if (!powered) {
-      legState.status = 'idle';
-    } else if (isError) {
-      legState.status = 'error';
-    } else if (liftY > 0.05) {
-      legState.status = 'lifting';
-    } else if (mode !== 'idle') {
-      legState.status = 'moving';
-    } else {
-      legState.status = 'grounded';
-    }
-
-    // Fußzielpunkt im robotRoot-Raum (y = Boden + Fußpad-Höhe + Hub)
-    _vA.set(restX + strideX, FOOT_PAD_HEIGHT + liftY, restZ + strideZ).applyQuaternion(yawQuat);
-    // Leichte Chassis-Boden-Ausrichtung bei Drehung & Positionierung
     const blinkOn = Math.sin(state.simTime * 11.0) > 0;
     solveIK(_vHip, _vA, yawQuat, legState, isError, blinkOn);
+  }
 
-    // Welt-Fußposition für Telemetrie speichern
-    _vB.copy(_vA).applyAxisAngle(_yAxis, state.heading);
-    legState.footWorld.x = state.position.x + _vB.x;
-    legState.footWorld.y = Math.max(0, liftY);
-    legState.footWorld.z = state.position.z + _vB.z;
+  function syncTelemetry(state, modeActive) {
+    const legState = state.legs[id];
+    const powered = state.powerState === 'online';
+    const isError = state.failure.active && state.failure.affectedLeg === id;
+    foot.getWorldPosition(_vB);
+    const footBottomY = Math.max(0, _vB.y - FOOT_PAD_HEIGHT);
+    legState.footWorld.x = _vB.x;
+    legState.footWorld.y = _vB.y - FOOT_PAD_HEIGHT;
+    legState.footWorld.z = _vB.z;
+
+    let nextStatus = 'grounded';
+    if (!powered) {
+      nextStatus = 'idle';
+    } else if (isError) {
+      nextStatus = 'error';
+    } else if (footBottomY > 0.035) {
+      nextStatus = 'lifting';
+    } else if (modeActive) {
+      nextStatus = 'moving';
+    }
+    legState.status = nextStatus;
+    updateLed(nextStatus, isError, Math.sin(state.simTime * 11.0) > 0);
   }
 
   return {
@@ -375,5 +532,6 @@ export function createLeg(id, materials) {
     foot,
     debugAxis,
     updateFromState,
+    syncTelemetry,
   };
 }

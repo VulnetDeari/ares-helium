@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { INITIAL_DEBRIS_POS, clamp, damp, pushLog } from '../state.js';
+import { clamp, damp, groundDebris, pushLog } from '../state.js';
 
 const _gripWorldPos = new THREE.Vector3();
 const _gripWorldQuat = new THREE.Quaternion();
@@ -201,24 +201,24 @@ export function createArm(materials, armRoot) {
   }
 
   function startGrabDemo(state) {
-    if (state.powerState !== 'online') return;
+    if (state.powerState !== 'online') return false;
     state.locomotion.mode = 'idle';
-    // Falls Trümmerstück schon seitlich abgelegt wurde, wieder vor den Roboter holen
-    const d = Math.hypot(
-      state.arm.debrisPos.x - INITIAL_DEBRIS_POS.x,
-      state.arm.debrisPos.z - INITIAL_DEBRIS_POS.z
-    );
-    if (d > 0.35 && !state.arm.debrisAttached) {
-      state.arm.debrisPos.x = INITIAL_DEBRIS_POS.x;
-      state.arm.debrisPos.y = INITIAL_DEBRIS_POS.y;
-      state.arm.debrisPos.z = INITIAL_DEBRIS_POS.z;
-      state.arm.debrisRotY = 0.16;
+
+    // Echte Reichweite von aktueller Roboter-Position prüfen — niemals teleportieren!
+    armRoot.updateWorldMatrix(true, false);
+    _slotInv.copy(armRoot.matrixWorld).invert();
+    _tmpTarget.set(state.arm.debrisPos.x, state.arm.debrisPos.y, state.arm.debrisPos.z).applyMatrix4(_slotInv);
+    const lx = _tmpTarget.x;
+    const lz = _tmpTarget.z - 0.16;
+    const horizDist = Math.hypot(lx, lz);
+    const relAngle = Math.abs(Math.atan2(lx, lz));
+
+    if (!state.arm.debrisAttached && (horizDist < 0.4 || horizDist > 1.32 || relAngle > 1.0)) {
+      pushLog(state, 'Debris out of arm reach — reposition robot or Reset Simulation', 'warn');
+      return false;
     }
-    state.position.x = 0;
-    state.position.z = 0;
-    state.heading = 0;
+
     state.body.targetHeight = 0.56;
-    state.body.targetYaw = 0;
     state.body.targetPitch = 5;
     state.body.targetRoll = 0;
     state.arm.demoActive = true;
@@ -226,6 +226,7 @@ export function createArm(materials, armRoot) {
     state.arm.demoStage = 'approach';
     state.arm.debrisAttached = false;
     pushLog(state, 'Debris removal sequence started', 'info');
+    return true;
   }
 
   function releaseDebris(state) {
@@ -234,10 +235,7 @@ export function createArm(materials, armRoot) {
     state.arm.demoStage = 'idle';
     if (state.arm.debrisAttached) {
       gripPoint.getWorldPosition(_gripWorldPos);
-      state.arm.debrisAttached = false;
-      state.arm.debrisPos.x = _gripWorldPos.x;
-      state.arm.debrisPos.y = 0.13;
-      state.arm.debrisPos.z = _gripWorldPos.z;
+      groundDebris(state, _gripWorldPos.x, _gripWorldPos.z);
       pushLog(state, 'Debris released to test floor', 'ok');
     } else {
       pushLog(state, 'Claw opened — no debris latched', 'info');
@@ -255,8 +253,9 @@ export function createArm(materials, armRoot) {
 
       if (t < 1.15) {
         if (state.arm.demoStage !== 'approach') state.arm.demoStage = 'approach';
+        const preLift = t < 0.7 ? 0.14 : 0.03;
         const sol = solveArmToWorld(
-          _tmpTarget.set(state.arm.debrisPos.x, state.arm.debrisPos.y + 0.04, state.arm.debrisPos.z)
+          _tmpTarget.set(state.arm.debrisPos.x, state.arm.debrisPos.y + preLift, state.arm.debrisPos.z)
         );
         targetTurretYaw = sol.yaw;
         state.arm.targetShoulder = sol.shoulderDeg;
@@ -274,26 +273,22 @@ export function createArm(materials, armRoot) {
         }
       } else if (t < 2.65) {
         if (state.arm.demoStage !== 'lift') state.arm.demoStage = 'lift';
-        state.arm.targetShoulder = -28;
-        state.arm.targetElbow = 26;
-        state.arm.targetWrist = 12;
+        state.arm.targetShoulder = -32;
+        state.arm.targetElbow = 24;
+        state.arm.targetWrist = 10;
       } else if (t < 3.8) {
         if (state.arm.demoStage !== 'move') state.arm.demoStage = 'move';
         targetTurretYaw = -0.82;
-        state.arm.targetShoulder = 8;
-        state.arm.targetElbow = 30;
-        state.arm.targetWrist = -18;
+        state.arm.targetShoulder = t < 3.3 ? -14 : 0;
+        state.arm.targetElbow = t < 3.3 ? 28 : 34;
+        state.arm.targetWrist = -12;
       } else if (t < 4.45) {
         if (state.arm.demoStage !== 'release') {
           state.arm.demoStage = 'release';
           state.arm.targetClawOpen = 0.96;
           if (state.arm.debrisAttached) {
             gripPoint.getWorldPosition(_gripWorldPos);
-            state.arm.debrisAttached = false;
-            state.arm.debrisPos.x = _gripWorldPos.x;
-            state.arm.debrisPos.y = 0.13;
-            state.arm.debrisPos.z = _gripWorldPos.z;
-            state.arm.debrisRotY = -0.45;
+            groundDebris(state, _gripWorldPos.x, _gripWorldPos.z, -0.45);
             pushLog(state, 'Debris lifted aside and released', 'ok');
           }
         }
@@ -329,12 +324,32 @@ export function createArm(materials, armRoot) {
     elbowJoint.rotation.x = THREE.MathUtils.degToRad(state.arm.elbow);
     wristJoint.rotation.z = THREE.MathUtils.degToRad(state.arm.wrist);
 
+    // Bodenschutz: Arm und gegriffenes Trümmerstück dürfen y = 0 nicht unterschreiten (inkl. Chassis-Neigung)
+    const minTipY = state.arm.debrisAttached ? 0.19 : 0.115;
+    for (let pass = 0; pass < 4; pass++) {
+      armRoot.updateWorldMatrix(true, true);
+      shoulderJoint.getWorldPosition(_tmpTarget);
+      const sx = _tmpTarget.x, sy = _tmpTarget.y, sz = _tmpTarget.z;
+      let maxLift = 0;
+      for (const [obj, minY] of [[elbowJoint, 0.095], [wristJoint, 0.115], [gripPoint, minTipY]]) {
+        obj.getWorldPosition(_gripWorldPos);
+        if (_gripWorldPos.y < minY) {
+          const dist = Math.hypot(_gripWorldPos.x - sx, _gripWorldPos.y - sy, _gripWorldPos.z - sz) || 1;
+          const liftRad = Math.asin(clamp((minY - _gripWorldPos.y) / dist, 0, 1)) * 1.25 + 0.02;
+          if (liftRad > maxLift) maxLift = liftRad;
+        }
+      }
+      if (maxLift <= 0.001) break;
+      shoulderJoint.rotation.x = Math.max(THREE.MathUtils.degToRad(-115), shoulderJoint.rotation.x - maxLift);
+    }
+
     const openAngle = 0.05 + state.arm.clawOpen * 0.44;
     leftFinger.rotation.y = openAngle;
     rightFinger.rotation.y = -openAngle;
 
     // Gegriffenes Trümmerstück direkt in Weltkoordinaten am Greifpunkt halten
     if (state.arm.debrisAttached && env?.grabbableDebris) {
+      armRoot.updateWorldMatrix(true, true);
       gripPoint.getWorldPosition(_gripWorldPos);
       gripPoint.getWorldQuaternion(_gripWorldQuat);
       env.grabbableDebris.position.copy(_gripWorldPos);

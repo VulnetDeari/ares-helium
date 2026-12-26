@@ -26,6 +26,82 @@ export const MISSION_LABELS = {
 export const INITIAL_DEBRIS_POS = { x: 0.0, y: 0.13, z: 1.88 };
 export const DROPPED_DEBRIS_POS = { x: -1.18, y: 0.13, z: 1.56 };
 
+// Begehbarer Arena-Radius (freie Fläche zwischen Zentrum und Außenhindernissen)
+export const ARENA_WALK_RADIUS = 4.6;
+
+// Prüft Eindringtiefe (> 0 = Kollision) eines Weltpunkts in ein rotiertes Arena-Hindernis
+function obstaclePenetration(obs, x, z, pad = 0) {
+  const dx = x - obs.x;
+  const dz = z - obs.z;
+  const c = Math.cos(obs.rotY);
+  const s = Math.sin(obs.rotY);
+  // Inverse der Three.js Y-Rotation: wx = lx*c + lz*s, wz = -lx*s + lz*c
+  const lx = dx * c - dz * s;
+  const lz = dx * s + dz * c;
+  const penX = obs.w * 0.5 + pad - Math.abs(lx);
+  const penZ = obs.d * 0.5 + pad - Math.abs(lz);
+  return penX > 0 && penZ > 0 ? Math.min(penX, penZ) : 0;
+}
+
+function obstacleTop(obs) {
+  return obs.kind === 'tunnel' ? obs.h + 0.36 : obs.h * (obs.kind === 'concrete' ? 1.25 : 1.0);
+}
+
+export function getObstacleTopAt(x, z, pad = 0.45) {
+  let maxTop = 0;
+  for (const obs of ARENA_OBSTACLES) {
+    if (obstaclePenetration(obs, x, z, pad) > 0) {
+      const top = obstacleTop(obs);
+      if (top > maxTop) maxTop = top;
+    }
+  }
+  return maxTop;
+}
+
+// Berechnet maximale Eindringtiefe von Chassis, Beinen und Greifarm an Kandidatenpose (x, z, heading)
+// Flaches/kleines Trümmerstück (h = 0.24 m) wird nur gegen den Rumpf geprüft (mit Greifarm-Stoppabstand).
+export function getRobotPosePenetration(state, x, z, heading, probes = [], padShrink = 0) {
+  let maxPen = Math.max(0, Math.hypot(x, z) - ARENA_WALK_RADIUS);
+  let blocker = maxPen > 0 ? 'arena boundary' : null;
+  const ch = Math.cos(heading);
+  const sh = Math.sin(heading);
+
+  if (!state.arm.debrisAttached) {
+    // 1.24 + 0.14 = 1.38 m: Rotation bei (0,0) bleibt frei (1.88 m), Vorwärtslauf stoppt bei z = 0.50 m (in Armreichweite!)
+    const d = Math.hypot(x - state.arm.debrisPos.x, z - state.arm.debrisPos.z);
+    const pen = 1.24 + 0.14 - d;
+    if (pen > maxPen) {
+      maxPen = pen;
+      blocker = 'debris';
+    }
+  }
+
+  for (const p of probes) {
+    const wx = x + p.lx * ch + p.lz * sh;
+    const wz = z - p.lx * sh + p.lz * ch;
+    const y = p.y ?? 0;
+    const pad = padShrink > 0 ? Math.max(0.02, p.pad - padShrink) : p.pad;
+
+    for (const obs of ARENA_OBSTACLES) {
+      if (y > obstacleTop(obs) + 0.08) continue;
+      const pen = obstaclePenetration(obs, wx, wz, pad);
+      if (pen > maxPen) {
+        maxPen = pen;
+        blocker = obs.id;
+      }
+    }
+  }
+  return { maxPen, blocker };
+}
+
+export function groundDebris(state, x, z, rotY) {
+  state.arm.debrisAttached = false;
+  state.arm.debrisPos.x = x;
+  state.arm.debrisPos.y = INITIAL_DEBRIS_POS.y;
+  state.arm.debrisPos.z = z;
+  if (rotY !== undefined) state.arm.debrisRotY = rotY;
+}
+
 // Wärmeziel-Position (abstrakter menschlicher Umriss im eingestürzten Tunnelbereich)
 export const HEAT_TARGET_POS = { x: 3.15, y: 0.0, z: 3.75 };
 
@@ -61,6 +137,11 @@ function createLegState(id) {
     liftAmount: 0,      // 0..1 animiert
     footOffset: { x: 0, y: 0, z: 0 },
     footWorld: { x: 0, y: 0, z: 0 },
+    anchor: null,       // gepflanzte Fußposition (robotRoot XZ) für rutschfreies Body-Yaw
+    yawStepActive: false,
+    yawStepT: 0,
+    yawStepFrom: { x: 0, z: 0 },
+    yawStepTo: { x: 0, z: 0 },
   };
 }
 
@@ -102,6 +183,9 @@ export function createInitialState(theme = 'dark') {
       walkSpeed: 62, // %
       stepHeight: 55, // %
       phase: 0,
+      walkBlend: 0,
+      rotBlend: 0,
+      lastBlockedKey: '',
       demoTime: 0,
       climbPhase: 0,
     },
@@ -257,9 +341,11 @@ export function applyZeroPose(state) {
   state.locomotion.phase = 0;
   setBodyTarget(state, POSE_PRESETS.zero);
   resetAllLegs(state);
+  if (state.arm.debrisAttached) {
+    groundDebris(state, state.arm.debrisPos.x, state.arm.debrisPos.z);
+  }
   state.arm.demoActive = false;
   state.arm.demoStage = 'idle';
-  state.arm.debrisAttached = false;
   state.arm.targetShoulder = 0;
   state.arm.targetElbow = 0;
   state.arm.targetWrist = 0;

@@ -230,6 +230,7 @@ export function createControls(state, { robot, sceneRig, applyTheme }) {
   bindClick('tog-autonomous', () => {
     if (state.powerState !== 'online') return;
     state.autonomous = !state.autonomous;
+    if (state.autonomous) state.locomotion.lastBlockedKey = '';
     pushLog(state, state.autonomous ? 'Autonomous mode enabled' : 'Autonomous mode disabled', 'info');
     syncFromState();
   });

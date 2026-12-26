@@ -74,6 +74,21 @@ export function createTelemetryView(minimap) {
     els.logList.replaceChildren(frag);
   }
 
+  function resolveModeText(state) {
+    if (state.powerState !== 'online' || state.mission !== 'standby') {
+      return state.missionModeText;
+    }
+    if (state.autonomous) return 'Autonomous Mode';
+    if (state.sensors.survivorScanActive) return 'Survivor Scan';
+    if (state.arm.demoActive) return 'Grab Debris Demo';
+    if (state.locomotion.mode === 'walk') return 'Walk Cycle';
+    if (state.locomotion.mode === 'crawl') return 'Crawl Forward';
+    if (state.locomotion.mode === 'rotate') return 'Rotate In Place';
+    if (state.locomotion.mode === 'climb') return 'Obstacle Climb';
+    if (state.drone.status !== 'DOCKED') return `Drone ${state.drone.status}`;
+    return state.missionModeText;
+  }
+
   function update(state, nowMs, force = false) {
     // Auf ~12 Hz drosseln, um DOM-Thrashing zu vermeiden
     if (!force && nowMs - lastUpdateTime < 82) return;
@@ -81,9 +96,10 @@ export function createTelemetryView(minimap) {
 
     const t = state.telemetry;
     const powered = state.powerState === 'online';
+    const modeLabel = resolveModeText(state);
 
     // Top-Bar Modus & Status-Punkt
-    els.modeText.textContent = state.missionModeText;
+    els.modeText.textContent = modeLabel;
     els.modeDot.className = 'status-dot';
     if (state.failure.active || state.powerState === 'shutdown') {
       els.modeDot.classList.add('is-error');
@@ -106,7 +122,7 @@ export function createTelemetryView(minimap) {
     els.damage.textContent = `${Math.round(t.damageLevel)}%`;
     setStatusClass(els.damage, t.damageLevel >= 20 ? 'is-error' : t.damageLevel >= 5 ? 'is-warn' : 'is-ok');
 
-    els.mode.textContent = state.missionModeText;
+    els.mode.textContent = modeLabel;
 
     // Sensoren
     const lidarActive = powered && state.sensors.lidar;

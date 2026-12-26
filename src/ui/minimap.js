@@ -27,13 +27,17 @@ export function createMinimap(canvas) {
 
     ctx.strokeStyle = isLight ? '#cbd5e1' : '#1f2b3d';
     ctx.lineWidth = 1;
-    for (let m = -6; m <= 6; m += 2) {
-      const [gx, gy] = toMap(m, m);
+    const halfSpanX = Math.ceil(w / (2 * scale));
+    const halfSpanZ = Math.ceil(h / (2 * scale));
+    for (let m = -halfSpanX; m <= halfSpanX; m += 2) {
+      const [gx] = toMap(m, 0);
       ctx.beginPath();
       ctx.moveTo(gx, 0);
       ctx.lineTo(gx, h);
       ctx.stroke();
-
+    }
+    for (let m = -halfSpanZ; m <= halfSpanZ; m += 2) {
+      const [, gy] = toMap(0, m);
       ctx.beginPath();
       ctx.moveTo(0, gy);
       ctx.lineTo(w, gy);
@@ -46,12 +50,12 @@ export function createMinimap(canvas) {
     ctx.arc(cx, cy, 2.2 * scale, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Feste Arena-Hindernisse
+    // Feste Arena-Hindernisse (Canvas +Y zeigt nach unten -> -rotY entspricht Three.js +rotY)
     for (const obs of ARENA_OBSTACLES) {
       const [ox, oy] = toMap(obs.x, obs.z);
       ctx.save();
       ctx.translate(ox, oy);
-      ctx.rotate(obs.rotY);
+      ctx.rotate(-obs.rotY);
       const ow = obs.w * scale;
       const od = obs.d * scale;
       if (obs.kind === 'tunnel') {

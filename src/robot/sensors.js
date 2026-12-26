@@ -186,30 +186,30 @@ export function createSensors(materials, sensorSlot, mastSlot, scene) {
   groundScanRing.position.y = 0.03;
   scene.add(groundScanRing);
 
-  // === Teleskopischer Kamera-Mast ===
+  // === Teleskopischer Kamera-Mast (überlappende Segmente ohne Lücke über 0..100%) ===
   const mastBase = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.068, 0.088, 0.24, 14),
+    new THREE.CylinderGeometry(0.068, 0.082, 0.28, 14),
     materials.armorDark
   );
-  mastBase.position.y = 0.12;
+  mastBase.position.y = 0.14;
   mastSlot.add(mastBase);
 
   const mastMid = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.048, 0.056, 0.58, 14),
+    new THREE.CylinderGeometry(0.048, 0.056, 0.62, 14),
     materials.steel
   );
-  mastMid.position.y = 0.22;
+  mastMid.position.y = 0.32;
   mastSlot.add(mastMid);
 
   const mastTop = new THREE.Group();
-  mastTop.position.y = 0.4;
+  mastTop.position.y = 0.46;
   mastSlot.add(mastTop);
 
   const mastPole = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.034, 0.04, 0.62, 14),
+    new THREE.CylinderGeometry(0.034, 0.04, 0.68, 14),
     materials.hydraulic
   );
-  mastPole.position.y = -0.05;
+  mastPole.position.y = -0.08;
   mastTop.add(mastPole);
 
   const mastCamHead = new THREE.Mesh(
@@ -272,10 +272,10 @@ export function createSensors(materials, sensorSlot, mastSlot, scene) {
     panGroup.rotation.y = THREE.MathUtils.degToRad(state.sensors.headYaw);
     tiltGroup.rotation.x = THREE.MathUtils.degToRad(-state.sensors.headPitch);
 
-    // Mast teleskopisch ausfahren (0..1 -> +0.96 m)
+    // Mast teleskopisch ausfahren (min. 8 cm Überlappung je Stufe auch bei 100%)
     const ext = clamp(state.sensors.mastHeight, 0, 1);
-    mastMid.position.y = 0.22 + ext * 0.44;
-    mastTop.position.y = 0.38 + ext * 0.96;
+    mastMid.position.y = 0.32 + ext * 0.19;
+    mastTop.position.y = 0.46 + ext * 0.66;
 
     const conesVisible = state.sensorCones;
     const lidarOn = powered && state.sensors.lidar;

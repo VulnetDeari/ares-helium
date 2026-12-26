@@ -2,6 +2,7 @@ import {
   MISSION_LABELS,
   POSE_PRESETS,
   clamp,
+  groundDebris,
   pushLog,
   resetAllLegs,
   setBodyTarget,
@@ -21,12 +22,18 @@ export function triggerEmergencyShutdown(state) {
   state.powerState = 'shutdown';
   state.autonomous = false;
   state.locomotion.mode = 'idle';
+  if (state.arm.debrisAttached) {
+    groundDebris(state, state.arm.debrisPos.x, state.arm.debrisPos.z);
+  }
   state.arm.demoActive = false;
   state.arm.demoStage = 'idle';
   state.sensors.survivorScanActive = false;
   state.failure.active = false;
   state.failure.severity = 0;
-  state.drone.status = 'DOCKED';
+  if (state.drone.status !== 'DOCKED') {
+    state.drone.status = 'RECALLING';
+    state.drone.phaseTime = 0;
+  }
   state.drone.cameraFeed = false;
   state.missionModeText = 'EMERGENCY SHUTDOWN';
   resetAllLegs(state);
@@ -97,6 +104,9 @@ export function applyMissionPreset(state, missionId, robot) {
     state.failure.active = false;
     state.failure.severity = 0;
     state.failure.stabilizing = false;
+  }
+  if (missionId !== 'warehouse' && state.drone.status !== 'DOCKED') {
+    robot?.getDrone()?.recallDrone(state);
   }
 
   switch (missionId) {
@@ -195,9 +205,9 @@ export function updateMissions(state, dt, robot) {
     }
   }
 
-  // Autonomer Modus (dezentes Patrouillieren & Scannen)
+  // Autonomer Modus (dezentes Patrouillieren & Scannen; kein Log-Spam bei Blockade)
   if (state.autonomous && !state.failure.active) {
-    if (state.locomotion.mode === 'idle') {
+    if (state.locomotion.mode === 'idle' && !state.locomotion.lastBlockedKey) {
       state.locomotion.mode = 'rotate';
       state.locomotion.walkSpeed = 32;
     }

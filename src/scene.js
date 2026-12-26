@@ -127,12 +127,13 @@ export function createSceneRig(viewportEl, initialTheme = 'dark') {
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    renderer.render(scene, camera);
   }
 
   function renderMainAndOptionalDroneFeed(showDroneFeed) {
     controls.update();
-    renderer.render(scene, camera);
 
+    // Drohnen-PiP vor dem Hauptbild rendern -> nur 1 Haupt-Renderpass pro Frame
     if (showDroneFeed && pipCanvas && pipCtx && pipCanvas.width > 0 && pipCanvas.height > 0) {
       const prevSize = renderer.getSize(_tmpVec2);
       const prevViewport = renderer.getViewport(_tmpVec4);
@@ -147,21 +148,22 @@ export function createSceneRig(viewportEl, initialTheme = 'dark') {
         renderer.render(scene, droneCamera);
         renderer.setScissorTest(false);
         renderer.setViewport(prevViewport);
+        const pr = renderer.getPixelRatio();
         pipCtx.drawImage(
           renderer.domElement,
           0,
-          renderer.domElement.height - h * renderer.getPixelRatio(),
-          w * renderer.getPixelRatio(),
-          h * renderer.getPixelRatio(),
+          renderer.domElement.height - h * pr,
+          w * pr,
+          h * pr,
           0,
           0,
           pipCanvas.width,
           pipCanvas.height
         );
-        // Hauptbild nach PiP-Pass sauber wiederherstellen
-        renderer.render(scene, camera);
       }
     }
+
+    renderer.render(scene, camera);
   }
 
   const _tmpVec2 = new THREE.Vector2();

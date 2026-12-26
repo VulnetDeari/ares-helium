@@ -66,6 +66,8 @@ telemetry.update(state, performance.now(), true);
 let lastTs = performance.now();
 let lastSyncTs = lastTs;
 let running = true;
+let prevDynamicState = false;
+let prevLocoMode = state.locomotion.mode;
 
 function stepSimulation(dt) {
   state.simTime += dt;
@@ -85,11 +87,15 @@ function animate(ts) {
   sceneRig.render(state.drone.cameraFeed);
   telemetry.update(state, ts);
 
-  // Laufende Choreografien/Missionen leicht gedrosselt mit Slidern abgleichen
-  if (ts - lastSyncTs > 140 && (state.arm.demoActive || state.sensors.survivorScanActive || state.autonomous)) {
+  // Laufende Choreografien/Missionen sowie deren Ende/Hindernisstopp sofort mit der UI abgleichen
+  const dynamicActive = state.arm.demoActive || state.sensors.survivorScanActive || state.autonomous;
+  const modeChanged = state.locomotion.mode !== prevLocoMode;
+  if (modeChanged || (prevDynamicState && !dynamicActive) || (ts - lastSyncTs > 140 && dynamicActive)) {
     lastSyncTs = ts;
     controls.syncFromState();
   }
+  prevDynamicState = dynamicActive;
+  prevLocoMode = state.locomotion.mode;
 
   requestAnimationFrame(animate);
 }
@@ -113,7 +119,7 @@ window.__ARES_HELIUM__ = {
   },
   advance(seconds, step = 0.05) {
     let rem = seconds;
-    while (rem > 0) {
+    while (rem > 1e-9) {
       const dt = Math.min(step, rem);
       stepSimulation(dt);
       rem -= dt;
